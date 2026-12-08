@@ -163,9 +163,16 @@ an agent with its own tab, and agents work in parallel:
   background tabs — so to watch, switch to the tab yourself.
 - **You see it working.** The page an agent works in gets a thin, soft glow at
   its edges and a small label in the corner — the agent's name and what it is
-  doing (reading, typing, clicking). It never takes clicks, moves the layout or
-  shows in screenshots and snapshots, follows `prefers-reduced-motion`, and
-  fades when the agent stops.
+  doing (reading, typing, clicking). A mouse pointer like your system's glides
+  from where it last was to what the agent clicks, hovers, drags or picks, and
+  the click lands when it gets there, so a screen recording shows what the
+  agent did. It only waits in a tab someone can see, for at most a quarter of
+  a second, while the agent checks its target anyway; in background tabs it
+  costs nothing. None of this takes clicks, moves the layout or shows in
+  screenshots and snapshots; it follows `prefers-reduced-motion` and fades
+  when the agent stops. The pointer, the label and the glow can each be turned
+  off in the popup's settings (to record the screen without them, say); notes
+  that wait for you still show.
 - **Tabs close when the agent is done.** The tabs opened for an agent, and the
   tabs its pages open (links to new tabs, popups), close when its session
   ends. If the server dies without saying so, they close after 10 seconds

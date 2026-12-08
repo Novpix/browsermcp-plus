@@ -340,6 +340,9 @@
       .check input {
         width: auto;
       }
+      .group {
+        margin-top: 12px;
+      }
       .empty {
         padding: 12px;
         color: var(--muted);
@@ -477,6 +480,19 @@
       <label class="check" title="Off: agents only work in tabs you connect, and in tabs they open from there.">
         <input id="autoConnect" type="checkbox" />
         Let agents open tabs of their own
+      </label>
+      <div class="small muted group">While an agent works, show:</div>
+      <label class="check" title="A mouse pointer that glides to what the agent clicks. Off: the agent clicks without it.">
+        <input id="lookCursor" type="checkbox" />
+        Its mouse pointer
+      </label>
+      <label class="check" title="What the agent is doing, bottom right. Notes that wait for you still show.">
+        <input id="lookLabel" type="checkbox" />
+        Status label (bottom right)
+      </label>
+      <label class="check" title="A soft blue edge around the page.">
+        <input id="lookGlow" type="checkbox" />
+        Glowing edge
       </label>
     </details>
 

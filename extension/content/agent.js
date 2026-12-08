@@ -997,7 +997,8 @@
       position: fixed; inset: 0; pointer-events: none;
       box-shadow: inset 0 0 0 1px rgba(10, 132, 255, .45), inset 0 0 22px rgba(10, 132, 255, .22), inset 0 0 64px rgba(10, 132, 255, .10);
     }
-    .handoff .glow, .paused .glow { display: none; }
+    .handoff .glow, .paused .glow, .noglow .glow { display: none; }
+    .nolabel:not(.handoff):not(.paused) .label { display: none; }
     .label {
       position: fixed; right: 14px; bottom: 14px; max-width: min(320px, calc(100vw - 28px));
       display: flex; align-items: center; gap: 7px; padding: 6px 12px 6px 10px; box-sizing: border-box;
@@ -1010,7 +1011,15 @@
     .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #0a84ff; box-shadow: 0 0 6px rgba(10, 132, 255, .7); }
     .handoff .dot { background: #ff9f0a; box-shadow: 0 0 6px rgba(255, 159, 10, .7); }
     .paused .dot { background: #f5f5f7; box-shadow: none; }
-    @media (prefers-reduced-motion: reduce) { .glow, .label { transition: none; } }
+    .cursor { position: fixed; left: 0; top: 0; opacity: 0; transition: opacity .3s ease; will-change: transform; }
+    .cursor.shown { opacity: 1; }
+    .arrow { display: block; width: 16px; height: 22px; transform-origin: 2px 2px; filter: drop-shadow(0 1px 1.2px rgba(0, 0, 0, .35)); }
+    .ripple {
+      position: fixed; left: -13px; top: -13px; width: 26px; height: 26px; box-sizing: border-box; border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, .9); box-shadow: 0 0 0 1px rgba(0, 0, 0, .3), inset 0 0 0 1px rgba(0, 0, 0, .3);
+      background: rgba(0, 0, 0, .08); opacity: 0;
+    }
+    @media (prefers-reduced-motion: reduce) { .glow, .label, .cursor { transition: none; } }
   `;
   let overlay = null;
 
@@ -1041,11 +1050,37 @@
     const text = document.createElement("span");
     text.className = "text";
     label.append(dot, text);
+    const cursor = makeCursor();
+    root.append(box, cursor.el, cursor.ripple);
     box.append(glow, label);
-    root.append(box);
     (document.documentElement || document).appendChild(host);
-    overlay = { host, box, text, timer: null, handoff: false, paused: false };
+    overlay = { host, box, glow, label, text, timer: null, handoff: false, paused: false, cursor };
     return overlay;
+  }
+
+  /** What to show while an agent works: the user turns each part off in the popup (to record the screen, say). */
+  let look = { cursor: true, label: true, glow: true };
+
+  function setLook(value) {
+    if (!value) return;
+    look = { cursor: value.cursor !== false, label: value.label !== false, glow: value.glow !== false };
+    if (!overlay) return;
+    lookClasses(overlay);
+    if (!look.cursor) hideCursor(overlay.cursor);
+  }
+
+  function lookClasses(o) {
+    o.box.classList.toggle("nolabel", !look.label);
+    o.box.classList.toggle("noglow", !look.glow);
+  }
+
+  // Turned off in the popup: pages already open follow at once.
+  try {
+    chrome.storage?.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.look) setLook(changes.look.newValue);
+    });
+  } catch {
+    // no storage here
   }
 
   // Real user input (not the page's own synthetic events) goes to the
@@ -1093,14 +1128,24 @@
   addEventListener("pointerdown", reportInput, true);
   addEventListener("keydown", reportInput, true);
 
-  /** Shows that `agent` is working here and what it is doing; fades out when it stops. */
-  function activity(agent, kind) {
+  /**
+   * Shows that `agent` is working here and what it is doing; fades out when
+   * it stops. `cursorAt` is where its cursor was in this tab: after the
+   * page changed, the cursor shows there again.
+   */
+  function activity(agent, kind, cursorAt = null, lookNow = null) {
+    setLook(lookNow);
     const o = ensureOverlay();
     if (!o || o.handoff || o.paused) return false;
     o.text.textContent = `${agent} · ${WORDS[LANG][kind] ?? kind}`;
     o.box.className = "on";
+    lookClasses(o);
     clearTimeout(o.timer);
     o.timer = setTimeout(() => (o.box.className = ""), 2_500);
+    const c = o.cursor;
+    if (!look.cursor) return true;
+    if (!c.pos && inView(cursorAt)) place(c, cursorAt);
+    if (c.pos) showCursor(c);
     return true;
   }
 
@@ -1118,6 +1163,8 @@
     o.handoff = true;
     o.text.textContent = `${WORDS[LANG].handoff}: ${note}${agent ? ` — ${agent}` : ""}`;
     o.box.className = "on handoff";
+    lookClasses(o);
+    hideCursor(o.cursor);
     startBlink(`🔑 ${WORDS[LANG].handoff}: ${note}`);
     return true;
   }
@@ -1139,6 +1186,8 @@
     o.paused = true;
     o.text.textContent = WORDS[LANG].paused;
     o.box.className = "on paused";
+    lookClasses(o);
+    hideCursor(o.cursor);
     return true;
   }
 
@@ -1148,6 +1197,171 @@
     overlay.paused = false;
     overlay.box.className = "";
     return true;
+  }
+
+  // --- The agent's cursor ---------------------------------------------------------
+  // Where the agent points, drawn over the page as an ordinary mouse pointer
+  // so a person watching, or a screen recording, sees what it does: it
+  // glides from where it last was to each target and presses there. It is
+  // only a picture: the input itself comes from the debugger, it never takes
+  // a click, and screenshots leave it out with the rest of the overlay. In a
+  // tab nobody sees it goes straight there, so agents working in the
+  // background never wait for it. The popup turns it off.
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  /** The arrow's tip in its own box: the point it clicks. */
+  const TIP = { x: 2, y: 2 };
+  /** The system's own pointer: black with a white edge on a Mac, white with a black edge elsewhere. */
+  const MAC = /mac/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? "");
+  /** The cursor fades out this long after the agent's last action here. */
+  const CURSOR_IDLE_MS = 8_000;
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+  function makeCursor() {
+    const el = document.createElement("div");
+    el.className = "cursor";
+    const arrow = document.createElementNS(SVG_NS, "svg");
+    arrow.setAttribute("class", "arrow");
+    arrow.setAttribute("viewBox", "0 0 16 22");
+    const shape = document.createElementNS(SVG_NS, "path");
+    shape.setAttribute("d", "M2 2v16.2l3.9-3.7 2.7 6.2 2.6-1.1-2.7-6.1h5.3z");
+    shape.setAttribute("fill", MAC ? "#000" : "#fff");
+    shape.setAttribute("stroke", MAC ? "#fff" : "#000");
+    shape.setAttribute("stroke-width", MAC ? "1.4" : "1");
+    shape.setAttribute("stroke-linejoin", "round");
+    arrow.append(shape);
+    el.append(arrow);
+    const ripple = document.createElement("div");
+    ripple.className = "ripple";
+    return { el, arrow, ripple, pos: null, glide: null, to: null, endsAt: 0, press: null, idle: null, last: null };
+  }
+
+  /**
+   * Sends the agent's cursor to (x, y) in this viewport, from where it is
+   * (or `from`, where it was before the page changed). `action` "click"
+   * presses when it gets there, "down" holds the button (a drag), "up" lets
+   * go. `seen` is false for a tab in the back of its window. Returns the
+   * milliseconds until it arrives, for the input to wait: 0 where nobody
+   * can see it move.
+   */
+  function pointer(x, y, { action = null, from = null, seen = true } = {}) {
+    const o = ensureOverlay();
+    const target = { x, y };
+    if (!o || o.handoff || o.paused || !look.cursor || !inView(target)) return 0;
+    const c = o.cursor;
+    const now = performance.now();
+    const moving = c.glide && c.endsAt > now;
+    let ms;
+    if (moving && Math.abs(c.to.x - x) < 2 && Math.abs(c.to.y - y) < 2) {
+      ms = c.endsAt - now; // on its way there already
+    } else {
+      const start = moving ? currentPoint(c) : c.pos ?? (inView(from) ? from : home());
+      c.glide?.cancel();
+      c.glide = null;
+      const watched = seen && document.visibilityState === "visible" && !reducedMotion.matches;
+      ms = watched ? glideMs(Math.hypot(x - start.x, y - start.y)) : 0;
+      place(c, target);
+      if (ms) {
+        c.glide = c.el.animate(arc(start, target), { duration: ms, easing: "cubic-bezier(.45, 0, .2, 1)" });
+        c.to = target;
+        c.endsAt = now + ms;
+      }
+      c.last = { from: start, to: target, ms: Math.round(ms), arrivesAt: Date.now() + ms };
+    }
+    showCursor(c);
+    if (action) press(c, action, target, ms);
+    return Math.ceil(ms);
+  }
+
+  /** Quick, and quicker for short moves: about 0.1 s across a button, at most 0.26 s across the screen. */
+  function glideMs(distance) {
+    return distance < 3 ? 0 : Math.min(260, 80 + 45 * Math.log2(1 + distance / 25));
+  }
+
+  /** Keyframes along a slight curve, as a hand moves a mouse. */
+  function arc(a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const bow = Math.min(40, d * 0.12);
+    const cx = (a.x + b.x) / 2 - (dy / d) * bow;
+    const cy = (a.y + b.y) / 2 + (dx / d) * bow;
+    const frames = [];
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12;
+      const u = 1 - t;
+      frames.push({ transform: tipAt(u * u * a.x + 2 * u * t * cx + t * t * b.x, u * u * a.y + 2 * u * t * cy + t * t * b.y) });
+    }
+    return frames;
+  }
+
+  const tipAt = (x, y) => `translate(${x - TIP.x}px, ${y - TIP.y}px)`;
+
+  function place(c, point) {
+    c.pos = { x: point.x, y: point.y };
+    c.el.style.transform = tipAt(point.x, point.y);
+  }
+
+  /** Where the cursor is right now, halfway through a glide too. */
+  function currentPoint(c) {
+    const m = new DOMMatrixReadOnly(getComputedStyle(c.el).transform);
+    return { x: m.m41 + TIP.x, y: m.m42 + TIP.y };
+  }
+
+  /** The click itself, when the cursor gets there: the arrow dips and a ring spreads from its tip. */
+  function press(c, action, point, delay) {
+    if (action !== "up") {
+      c.ripple.animate(
+        [
+          { transform: `translate(${point.x}px, ${point.y}px) scale(.3)`, opacity: 0.95 },
+          { transform: `translate(${point.x}px, ${point.y}px) scale(${action === "down" ? 0.9 : 1.5})`, opacity: 0 },
+        ],
+        { delay, duration: 450, easing: "cubic-bezier(.2, .7, .3, 1)" },
+      );
+    }
+    c.press?.cancel();
+    c.press = null;
+    if (action === "click") {
+      c.arrow.animate([{ transform: "scale(1)" }, { transform: "scale(.8)", offset: 0.35 }, { transform: "scale(1)" }], { delay, duration: 220, easing: "ease-out" });
+    } else if (action === "down") {
+      c.press = c.arrow.animate([{ transform: "scale(1)" }, { transform: "scale(.82)" }], { delay, duration: 110, fill: "forwards" });
+    } else if (action === "up") {
+      c.arrow.animate([{ transform: "scale(.82)" }, { transform: "scale(1)" }], { delay, duration: 110 });
+    }
+  }
+
+  function showCursor(c) {
+    c.el.classList.add("shown");
+    clearTimeout(c.idle);
+    c.idle = setTimeout(() => c.el.classList.remove("shown"), CURSOR_IDLE_MS);
+  }
+
+  function hideCursor(c) {
+    c.glide?.cancel();
+    c.glide = null;
+    clearTimeout(c.idle);
+    c.el.classList.remove("shown");
+  }
+
+  function inView(point) {
+    return !!point && point.x >= 0 && point.y >= 0 && point.x <= innerWidth && point.y <= innerHeight;
+  }
+
+  /** Where a cursor new to this tab comes from: just above the agent's label. */
+  function home() {
+    return { x: Math.max(0, innerWidth - 48), y: Math.max(0, innerHeight - 56) };
+  }
+
+  /** What the overlay shows now (for tests). */
+  function overlayState() {
+    if (!overlay) return null;
+    const c = overlay.cursor;
+    const showing = (el) => overlay.box.classList.contains("on") && getComputedStyle(el).display !== "none";
+    return {
+      cursor: { pos: c.pos, shown: c.el.classList.contains("shown"), last: c.last },
+      label: showing(overlay.label),
+      glow: showing(overlay.glow),
+    };
   }
 
   // Title and icon alternation for a tab that waits for the user.
@@ -1212,6 +1426,6 @@
     snapshot, frameSnapshot, element, check, prepareTarget, center: centerOf, blocker, dragPoints, editKind, setValue,
     selectContent, fieldValue, isChecked, isNativeSelect, selectOptions, isFileInput, scrollIntoView, viewport,
     mutations, quietFor, changes, setPrefix, probe, frameOffset, frameBlocker, info, boxIn, readText, frameText, resourceOf, guardSecret,
-    activity, handoffNotice, handoffClear, paused, pauseClear, overlayHidden,
+    activity, handoffNotice, handoffClear, paused, pauseClear, overlayHidden, pointer, overlayState,
   };
 })();

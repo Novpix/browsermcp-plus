@@ -92,6 +92,12 @@ const state = {
   port: DEFAULT_PORT,
   /** Stay connected to the server without connected tabs, so agents can open their own. */
   autoConnect: true,
+  /**
+   * What the page shows while an agent works there: its cursor, the status
+   * label (bottom right) and the glowing edge. Each can be turned off in the
+   * popup, e.g. to record the screen without them.
+   */
+  look: { cursor: true, label: true, glow: true },
   /** The user stopped all agents: no server connection until they resume or connect a tab. */
   paused: false,
   ws: null,
@@ -172,6 +178,10 @@ const state = {
   queues: new Map(),
   /** tabId -> tab ids opened by the page during the running action. */
   opened: new Map(),
+  /** tabId -> { x, y }: where the agent's cursor last went, so it carries on from there after the page changes. */
+  cursors: new Map(),
+  /** tabId -> the last cursor message sent there, so they reach the page in order. */
+  aiming: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -210,12 +220,13 @@ function restore() {
 async function load() {
   const [saved, local] = await Promise.all([
     chrome.storage.session.get(["pool", "created", "sessions", "lostAt", "paused", "handoffs", "stepIns", "taken", "groupId", "shown"]),
-    chrome.storage.local.get(["port", "autoConnect", "installId", "profile", "agentTabs"]),
+    chrome.storage.local.get(["port", "autoConnect", "installId", "profile", "agentTabs", "look"]),
   ]);
   // The extension was reloaded: session storage is empty, the local copy is not.
   const tabsSaved = saved.created ? saved : (local.agentTabs ?? {});
   if (Number.isInteger(local.port)) state.port = local.port;
   if (typeof local.autoConnect === "boolean") state.autoConnect = local.autoConnect;
+  for (const key of Object.keys(state.look)) if (typeof local.look?.[key] === "boolean") state.look[key] = local.look[key];
   state.installId = typeof local.installId === "string" ? local.installId : crypto.randomUUID();
   if (local.installId !== state.installId) await chrome.storage.local.set({ installId: state.installId });
   if (typeof local.profile?.directory === "string") state.profile = local.profile;
@@ -698,6 +709,15 @@ async function setAutoConnect(value) {
   else closeSocket();
 }
 
+/** Turns one part of the on-page look on or off; pages already open follow at once (storage change). */
+async function setLook(key, value) {
+  await restore();
+  if (!(key in state.look)) throw new Error(`Unknown setting "${key}"`);
+  state.look = { ...state.look, [key]: !!value };
+  if (!state.look.cursor) state.cursors.clear();
+  await chrome.storage.local.set({ look: state.look });
+}
+
 function shortLabel(name) {
   return (name || "AI").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 3).toUpperCase() || "AI";
 }
@@ -1129,7 +1149,7 @@ async function execute({ type, payload = {} }, session) {
 /** The page shows (subtly) that this agent is at work, and doing what. Never waited for. */
 function showActivity(tabId, session, kind) {
   if (state.handoffs.has(tabId)) return;
-  runAgent(tabId, 0, "activity", [session.name, kind]).catch(() => {});
+  runAgent(tabId, 0, "activity", [session.name, kind, state.cursors.get(tabId) ?? null, state.look]).catch(() => {});
 }
 
 function withTimeout(promise, ms, label) {
@@ -1481,6 +1501,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   state.stepIns.delete(tabId);
   state.agentWindow.delete(tabId);
   state.openedByAgent.delete(tabId);
+  state.cursors.delete(tabId);
+  state.aiming.delete(tabId);
   const wasTaken = state.taken.delete(tabId);
   chrome.notifications?.clear(`take-${tabId}`).catch(() => {});
   const handedOff = state.handoffs.delete(tabId) || wasTaken;
@@ -2085,6 +2107,8 @@ async function pointFor(tabId, ref, check = true) {
   await revealFrames(tabId, ref);
   await callRef(tabId, ref, "prepareTarget", check);
   let point = await callRef(tabId, ref, "center");
+  // The cursor sets off now, while the checks below run.
+  if (!frameOfRef(ref)) void aim(tabId, point);
   for (let i = 0; i < 6; i++) {
     await sleep(30);
     const next = await callRef(tabId, ref, "center");
@@ -2150,8 +2174,48 @@ function exceptionText(details) {
 // ---------------------------------------------------------------------------
 // Input helpers
 
-async function mouseClick(tabId, { x, y }) {
+/**
+ * Sends the agent's cursor (drawn by the page agent) to a point of the tab's
+ * viewport, `action` being what it does there ("click", "down", "up").
+ * Resolves with the milliseconds until it gets there, which the input waits
+ * for so a recording shows the cursor arrive and then the page respond: 0 in
+ * a tab nobody sees. Never fails: the cursor is only a picture.
+ */
+function aim(tabId, point, action = null) {
+  if (!state.look.cursor) return Promise.resolve(0);
+  const from = state.cursors.get(tabId) ?? null;
+  state.cursors.set(tabId, { x: point.x, y: point.y });
+  const sent = (state.aiming.get(tabId) ?? Promise.resolve())
+    .then(async () => {
+      // A tab in the back of its window cannot be seen, whatever its page says.
+      const seen = (await chrome.tabs.get(tabId).catch(() => null))?.active === true;
+      return runAgent(tabId, 0, "pointer", [point.x, point.y, { action, from, seen }]);
+    })
+    .then((ms) => Number(ms) || 0, () => 0);
+  state.aiming.set(tabId, sent);
+  return sent;
+}
+
+/** Waits for the cursor to reach a point (not at all where nobody sees it). */
+async function glideTo(tabId, point, action = null) {
+  const ms = await aim(tabId, point, action);
+  if (ms > 0) await sleep(ms);
+}
+
+/** Points the cursor at an element the agent changes without a click (a select, a date): only a picture. */
+async function aimAt(tabId, ref) {
+  try {
+    const point = await toTopPoint(tabId, ref, await callRef(tabId, ref, "center"));
+    await glideTo(tabId, point, "click");
+  } catch {
+    // no visible box: nothing to point at
+  }
+}
+
+async function mouseClick(tabId, point) {
+  const { x, y } = point;
   state.activated.add(tabId);
+  await glideTo(tabId, point, "click");
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
@@ -2172,16 +2236,22 @@ async function drag(tabId, from, to) {
   );
   await cdp(tabId, "Input.setInterceptDrags", { enabled: true });
   try {
+    await glideTo(tabId, from, "down");
     await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x, y: from.y });
     await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1 });
+    // The moves keep pace with the cursor, which carries the item across.
+    const glide = await aim(tabId, to);
+    const arrives = Date.now() + glide;
     const steps = 8;
     for (let i = 1; i <= steps; i++) {
       const x = from.x + ((to.x - from.x) * i) / steps;
       const y = from.y + ((to.y - from.y) * i) / steps;
+      if (glide) await sleep(glide / steps);
       await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
       if (dragData) break;
     }
     await Promise.race([intercepted, sleep(100)]);
+    if (arrives > Date.now()) await sleep(arrives - Date.now());
     if (dragData) {
       // Native HTML5 drag and drop.
       for (const type of ["dragEnter", "dragOver", "drop"]) {
@@ -2189,6 +2259,7 @@ async function drag(tabId, from, to) {
       }
     }
     await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1 });
+    void aim(tabId, to, "up");
   } finally {
     await cdp(tabId, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
   }
@@ -2199,6 +2270,7 @@ async function typeInto(tabId, ref, text, { submit = false, slowly = false } = {
   const kind = await callRef(tabId, ref, "editKind");
   if (kind === "direct") {
     // Date, time, colour and range inputs cannot be typed into reliably.
+    await aimAt(tabId, ref);
     await callRef(tabId, ref, "setValue", text);
   } else {
     try {
@@ -2243,9 +2315,11 @@ async function fillField(tabId, { name, type, ref, value }) {
       if (!(await callRef(tabId, ref, "isNativeSelect"))) {
         throw new Error("not a native <select>; open it with browser_click and click the option instead");
       }
+      await aimAt(tabId, ref);
       return `${name}: ${(await callRef(tabId, ref, "selectOptions", [value])).join(", ")}`;
     }
     case "slider":
+      await aimAt(tabId, ref);
       return `${name}: ${await callRef(tabId, ref, "setValue", value)}`;
     default:
       throw new Error(`unsupported field type "${type}"`);
@@ -2497,8 +2571,9 @@ const handlers = {
     return runAction(
       tabId,
       async () => {
-        const { x, y } = await pointFor(tabId, ref, false);
-        await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        const point = await pointFor(tabId, ref, false);
+        await glideTo(tabId, point);
+        await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
       },
       { session },
     );
@@ -2526,7 +2601,14 @@ const handlers = {
   },
   async browser_select_option({ ref, values }, { tabId, session }) {
     // A DOM-level change: no debugger.
-    return runAction(tabId, () => callRef(tabId, ref, "selectOptions", values), { session });
+    return runAction(
+      tabId,
+      async () => {
+        await aimAt(tabId, ref);
+        return callRef(tabId, ref, "selectOptions", values);
+      },
+      { session },
+    );
   },
   async browser_screenshot({ ref, fullPage } = {}, { tabId }) {
     await ensureAttached(tabId);
@@ -2853,6 +2935,7 @@ async function status() {
     port: state.port,
     version: chrome.runtime.getManifest().version,
     autoConnect: state.autoConnect,
+    look: state.look,
     paused: state.paused,
     profile: state.profile,
     account: state.account?.email ?? null,
@@ -2902,6 +2985,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     focusTab: () => focusTab(message.tabId),
     setPort: () => setPort(message.port).then(status),
     setAutoConnect: () => setAutoConnect(message.value).then(status),
+    setLook: () => setLook(message.key, message.value).then(status),
   };
   const action = actions[message?.cmd];
   if (!action) return false;
@@ -2913,7 +2997,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 globalThis.bmcp = {
-  connectTab, disconnectTab, disconnectAll, keepTab, resume, setPort, setAutoConnect, status, checkOrphans, handoffSeen,
+  connectTab, disconnectTab, disconnectAll, keepTab, resume, setPort, setAutoConnect, setLook, status, checkOrphans, handoffSeen,
   sweepDebugger,
   giveBack,
   /** Tabs this extension's debugger is attached to (Playwright attaches to every tab itself). */

@@ -2,7 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- The agent's mouse pointer: in a tab someone can see, a pointer like the
+  system's (black on a Mac, white elsewhere) glides from where it last was to
+  what the agent clicks, hovers, drags, types into or picks, and the click
+  lands when it gets there, so screen recordings show what the agent did. It
+  carries on from the same spot after the page changes. It waits at most
+  0.26 s, mostly while the target is checked anyway, and not at all in
+  background tabs. Screenshots and snapshots leave it out.
+- Settings in the popup to hide the pointer, the status label and the glowing
+  edge, each on its own (to record the screen without them). Notes that wait
+  for the user still show.
+
 ### Fixed
+
+- Switching apps, shortcuts and scrolling no longer pause the agent as if the
+  user stepped in: a modifier alone, Cmd/Ctrl shortcuts (paste, cut and undo
+  in a field still count), keys that scroll the page, presses on a scrollbar
+  or with another button, and input in a tab that is not visible are left out.
 
 - A page that retitled itself while a handed-over tab showed its note cut
   that blink short, so the note could stay away for two seconds. The note now

@@ -228,7 +228,15 @@ function render(status) {
   $("stopAll").onclick = () => run(() => call("disconnectAll"));
   if (document.activeElement !== $("port")) $("port").value = status.port;
   $("autoConnect").checked = status.autoConnect;
+  for (const [id, key] of LOOK) $(id).checked = status.look?.[key] !== false;
 }
+
+/** On-page look settings: checkbox -> key. */
+const LOOK = [
+  ["lookCursor", "cursor"],
+  ["lookLabel", "label"],
+  ["lookGlow", "glow"],
+];
 
 async function run(action) {
   $("error").textContent = "";
@@ -245,6 +253,7 @@ $("port").addEventListener("change", () => {
 });
 
 $("autoConnect").addEventListener("change", () => run(() => call("setAutoConnect", { value: $("autoConnect").checked })));
+for (const [id, key] of LOOK) $(id).addEventListener("change", () => run(() => call("setLook", { key, value: $(id).checked })));
 
 run(() => call("status"));
 setInterval(() => run(() => call("status")), 1000);
